@@ -1,0 +1,64 @@
+{
+    "configurations": [
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:win-embedded-swift}",
+            "name": "Debug win-embedded-swift",
+            "target": "win-embedded-swift",
+            "configuration": "debug",
+            "preLaunchTask": "swift: Build Debug win-embedded-swift"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:win-embedded-swift}",
+            "name": "Release win-embedded-swift",
+            "target": "win-embedded-swift",
+            "configuration": "release",
+            "preLaunchTask": "swift: Build Release win-embedded-swift"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:win-embedded-swift}",
+            "name": "Debug embedded-desktop",
+            "target": "embedded-desktop",
+            "configuration": "debug",
+            "preLaunchTask": "swift: Build Debug embedded-desktop"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:win-embedded-swift}",
+            "name": "Release embedded-desktop",
+            "target": "embedded-desktop",
+            "configuration": "release",
+            "preLaunchTask": "swift: Build Release embedded-desktop"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:win-embedded-swift}",
+            "name": "Debug embedded-concurrency",
+            "target": "embedded-concurrency",
+            "configuration": "debug",
+            "preLaunchTask": "swift: Build Debug embedded-concurrency"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:win-embedded-swift}",
+            "name": "Release embedded-concurrency",
+            "target": "embedded-concurrency",
+            "configuration": "release",
+            "preLaunchTask": "swift: Build Release embedded-concurrency"
+        }
+    ]
+}

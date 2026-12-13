@@ -1,0 +1,687 @@
+--- a/Actor.cpp
++++ b/Actor.cpp
+@@ -2731,6 +2731,10 @@
+ 
+   _swift_tsan_release(job);
+ 
++  if (serialExecutorRef.isMainExecutor()) {
++    return swift_task_enqueueMainExecutor(job);
++  }
++
+   if (serialExecutorRef.isGeneric()) {
+     if (auto task = dyn_cast<AsyncTask>(job)) {
+       auto taskExecutorRef = task->getPreferredTaskExecutor();
+@@ -2809,64 +2813,7 @@
+   asImpl(_actor)->initialize();
+ }
+ 
+-/// Compute the minimal allocation size for a 'remote' distributed actor reference.
+-///
+-/// Remote distributed actors are proxy objects that only need storage for the
+-/// `id`, `actorSystem`, and `unownedExecutor` fields. Any user-defined stored
+-/// properties beyond those three are never initialized or accessed on a remote
+-/// instance, so we can trim the allocation at the offset where the first
+-/// user-defined field would begin.
+-static size_t
+-getDistributedRemoteActorAllocSize(const ClassMetadata *metadata) {
+-  auto description = metadata->getDescription();
+-  uint32_t numFields = description->NumFields;
+-
+-  assert(numFields >= 3 &&
+-         "distributed actor must have at least id, actorSystem, and "
+-         "unownedExecutor fields");
+-
+-  if (numFields >= 4) {
+-    // The 4th field is the first user-defined stored property.
+-    // Its offset marks the end of the synthesized fields,
+-    // so it is exactly  how much storage we need.
+-    const auto *fieldOffsets = metadata->getFieldOffsets();
+-    return fieldOffsets[3];
+-  }
+-
+-  // Only the three required fields exist, remote-ref and local instances have the same size.
+-  return metadata->getInstanceSize();
+-}
+-
+-OpaqueValue*
+-swift::swift_distributedActor_remote_initialize(const Metadata *actorType) {
+-  const ClassMetadata *metadata = actorType->getClassObject();
+-
+-  // Use a smaller allocation that only covers the id and actorSystem fields,
+-  // since remote proxies never access user-defined stored properties.
+-  size_t allocSize = getDistributedRemoteActorAllocSize(metadata);
+-  assert(allocSize <= metadata->getInstanceSize() && "Remote reference size was larger than a local instance size!?");
+-  HeapObject *alloc = swift_allocObject(metadata,
+-                                        allocSize,
+-                                        metadata->getInstanceAlignMask());
+-
+-  // Zero the body so that the destructor can safely release fields without
+-  // encountering uninitialized memory.
+-  memset((void *)(alloc + 1), 0, allocSize - sizeof(HeapObject));
+-
+-  // If it is a default actor, we reuse the same layout as DefaultActorImpl,
+-  // and store flags in the allocation directly as we initialize it.
+-  if (isDefaultActorClass(metadata)) {
+-    auto actor = asImpl(reinterpret_cast<DefaultActor *>(alloc));
+-    actor->initialize(/*remote*/true);
+-    assert(swift_distributed_actor_is_remote(alloc));
+-    return reinterpret_cast<OpaqueValue*>(actor);
+-  } else {
+-    auto actor = asImpl(reinterpret_cast<NonDefaultDistributedActor *>(alloc));
+-    actor->initialize(/*remote*/true);
+-    assert(swift_distributed_actor_is_remote(alloc));
+-    return reinterpret_cast<OpaqueValue*>(actor);
+-  }
+-}
++
+ 
+ bool swift::swift_distributed_actor_is_remote(HeapObject *_actor) {
+ #if !SWIFT_CONCURRENCY_EMBEDDED
+--- a/ConcurrencyHooks.cpp
++++ b/ConcurrencyHooks.cpp
+@@ -148,10 +148,10 @@
+                             const swift::Metadata *selfType,
+                             const swift::SerialExecutorWitnessTable *wtable)
+ {
+-  auto executorRef = _task_serialExecutor_getExecutorRef(executor,
+-                                                         selfType,
+-                                                         wtable);
+-  return swift_task_isCurrentExecutor(executorRef);
++  if (wtable)
++    swift_Concurrency_fatalError(0, "Custom serial executor isolation is unavailable");
++  return swift_task_isCurrentExecutor(swift::SerialExecutorRef::forDefaultActor(
++      reinterpret_cast<swift::DefaultActor *>(executor)));
+ }
+ 
+ bool
+--- a/CooperativeGlobalExecutor.cpp
++++ b/CooperativeGlobalExecutor.cpp
+@@ -31,6 +31,8 @@
+ #include "swift/shims/Visibility.h"
+ 
+ #include <chrono>
++#include <mutex>
++#include <condition_variable>
+ #ifndef SWIFT_THREADING_NONE
+ # include <thread>
+ #endif
+@@ -113,22 +115,35 @@
+ 
+ } // end anonymous namespace
+ 
++static std::mutex queueMutex;
++static std::condition_variable queueChanged;
+ static JobPriorityQueue JobQueue;
++static JobPriorityQueue MainQueue;
++// This executor uses an opaque identity and the reserved bit above the
++// ordinary and synchronous-start tags. Only the main queue runs its jobs.
++static SwiftHeapObject mainExecutorIdentity;
++static constexpr uintptr_t mainExecutorTag = 4;
+ static SwiftJob *DelayedJobQueue = nullptr;
+ 
+ /// Insert a job into the cooperative global queue.
+ SWIFT_CC(swift)
+ void swift_task_enqueueGlobalImpl(SwiftJob *job) {
+   assert(job && "no job provided");
+-  JobQueue.enqueue(job);
++  {
++    std::lock_guard lock(queueMutex);
++    JobQueue.enqueue(job);
++  }
++  queueChanged.notify_one();
+ }
+ 
+ /// Enqueues a task on the main executor.
+ SWIFT_CC(swift)
+ void swift_task_enqueueMainExecutorImpl(SwiftJob *job) {
+-  // The cooperative executor does not distinguish between the main
+-  // queue and the global queue.
+-  swift_task_enqueueGlobalImpl(job);
++  {
++    std::lock_guard lock(queueMutex);
++    MainQueue.enqueue(job);
++  }
++  queueChanged.notify_one();
+ }
+ 
+ static void insertDelayedJob(SwiftJob *newJob, JobDeadline deadline) {
+@@ -151,7 +166,7 @@
+ 
+ SWIFT_CC(swift)
+ void swift_task_checkIsolatedImpl(SwiftExecutorRef executor) {
+-  swift_executor_invokeSwiftCheckIsolated(executor);
++  if (!swift_executor_invokeSwiftCheckIsolated(executor)) std::abort();
+ }
+ 
+ SWIFT_CC(swift)
+@@ -170,7 +185,11 @@
+                     std::chrono::nanoseconds(delay));
+   JobDeadlineStorage<>::set(newJob, deadline);
+ 
+-  insertDelayedJob(newJob, deadline);
++  {
++    std::lock_guard lock(queueMutex);
++    insertDelayedJob(newJob, deadline);
++  }
++  queueChanged.notify_one();
+ }
+ 
+ SWIFT_CC(swift)
+@@ -190,7 +209,11 @@
+                     std::chrono::nanoseconds(delta));
+   JobDeadlineStorage<>::set(newJob, deadline);
+ 
+-  insertDelayedJob(newJob, deadline);
++  {
++    std::lock_guard lock(queueMutex);
++    insertDelayedJob(newJob, deadline);
++  }
++  queueChanged.notify_one();
+ }
+ 
+ /// Recognize jobs in the delayed-jobs queue that are ready to execute
+@@ -216,30 +239,19 @@
+   DelayedJobQueue = nextDelayedJob;
+ }
+ 
+-static void sleepThisThreadUntil(JobDeadline deadline) {
+-#ifdef SWIFT_THREADING_NONE
+-  auto duration = deadline - std::chrono::steady_clock::now();
+-  // If the deadline is in the past, don't sleep with invalid negative value
+-  if (duration <= std::chrono::nanoseconds::zero()) {
+-    return;
+-  }
+-  auto sec = std::chrono::duration_cast<std::chrono::seconds>(duration);
+-  auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(duration - sec);
+-
+-  struct timespec ts;
+-  ts.tv_sec = sec.count();
+-  ts.tv_nsec = ns.count();
+-  while (nanosleep(&ts, &ts) == -1 && errno == EINTR);
+-#else
+-  std::this_thread::sleep_until(deadline);
+-#endif
+-}
+-
+ /// Claim the next job from the cooperative global queue.
+-static SwiftJob *claimNextFromCooperativeGlobalQueue() {
++static SwiftJob *claimNextFromCooperativeGlobalQueue(bool waitForWork, SwiftExecutorRef &executor) {
++  std::unique_lock lock(queueMutex);
+   while (true) {
+     // Move any delayed jobs that are now ready into the primary queue.
+     recognizeReadyDelayedJobs();
++
++    if (waitForWork) {
++      if (auto job = MainQueue.dequeue()) {
++        executor = swift_task_getMainExecutorImpl();
++        return job;
++      }
++    }
+ 
+     // If there's a job in the primary queue, run it.
+     if (auto job = JobQueue.dequeue()) {
+@@ -250,11 +262,12 @@
+     // TODO: should the donator have some say in this?
+     if (auto delayedJob = DelayedJobQueue) {
+       auto deadline = JobDeadlineStorage<>::get(delayedJob);
+-      sleepThisThreadUntil(deadline);
++      queueChanged.wait_until(lock, deadline);
+       continue;
+     }
+ 
+-    return nullptr;
++    if (!waitForWork) return nullptr;
++    queueChanged.wait(lock);
+   }
+ }
+ 
+@@ -262,27 +275,29 @@
+ swift_task_donateThreadToGlobalExecutorUntilImpl(bool (*condition)(void *),
+                                                  void *conditionContext) {
+   while (!condition(conditionContext)) {
+-    auto job = claimNextFromCooperativeGlobalQueue();
++    auto executor = swift_executor_generic();
++    auto job = claimNextFromCooperativeGlobalQueue(false, executor);
+     if (!job) return;
+-    swift_job_run(job, swift_executor_generic());
++    swift_job_run(job, executor);
+   }
+ }
+ 
+ SWIFT_RUNTIME_ATTRIBUTE_NORETURN SWIFT_CC(swift)
+ void swift_task_asyncMainDrainQueueImpl() {
+   while (true) {
+-    auto job = claimNextFromCooperativeGlobalQueue();
++    auto executor = swift_executor_generic();
++    auto job = claimNextFromCooperativeGlobalQueue(true, executor);
+     assert(job && "We should never run out of jobs on the async main queue.");
+-    swift_job_run(job, swift_executor_generic());
++    swift_job_run(job, executor);
+   }
+ }
+ 
+ SWIFT_CC(swift)
+ SwiftExecutorRef swift_task_getMainExecutorImpl() {
+-  return swift_executor_generic();
++  return {&mainExecutorIdentity, mainExecutorTag};
+ }
+ 
+ SWIFT_CC(swift)
+ bool swift_task_isMainExecutorImpl(SwiftExecutorRef executor) {
+-  return swift_executor_isGeneric(executor);
+-}
++  return executor.identity == &mainExecutorIdentity;
++}
+--- a/Executor.swift
++++ b/Executor.swift
+@@ -612,8 +612,7 @@
+   static var defaultExecutor: any TaskExecutor { get }
+ }
+ 
+-@available(StdlibDeploymentTarget 6.3, *)
+-typealias DefaultExecutorFactory = PlatformExecutorFactory
++
+ 
+ @_spi(ExperimentalCustomExecutors)
+ @available(StdlibDeploymentTarget 6.3, *)
+@@ -625,13 +624,7 @@
+   Task._defaultExecutor = factory.defaultExecutor
+ }
+ 
+-@available(SwiftStdlib 6.3, *)
+-@_silgen_name("swift_createDefaultExecutors")
+-func _createDefaultExecutors() {
+-  if Task._defaultExecutor == nil {
+-    _createExecutors(factory: DefaultExecutorFactory.self)
+-  }
+-}
++
+ 
+ #if os(WASI) || (!$Embedded && !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY)
+ extension MainActor {
+--- a/ExecutorBridge.cpp
++++ b/ExecutorBridge.cpp
+@@ -32,15 +32,17 @@
+ 
+ extern "C" SWIFT_CC(swift)
+ void swift_createDefaultExecutorsOnce() {
+-  static swift::once_t createExecutorsOnce;
+-
+-  swift::once(createExecutorsOnce, swift_createDefaultExecutors);
++  // The native cooperative executor owns the process-wide queue.
+ }
+ 
+-#if SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
++extern "C" SWIFT_CC(swift) TaskExecutorRef swift_getDefaultExecutor() {
++  return TaskExecutorRef::undefined();
++}
++
++#if SWIFT_CONCURRENCY_EMBEDDED || SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
+ extern "C" SWIFT_CC(swift)
+ SerialExecutorRef swift_getMainExecutor() {
+-  return SerialExecutorRef::generic();
++  return swift_task_getMainExecutor();
+ }
+ #endif
+ 
+--- a/ExecutorBridge.swift
++++ b/ExecutorBridge.swift
+@@ -106,11 +106,7 @@
+ #endif // SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
+ #endif // os(WASI) || !$Embedded
+ 
+-@available(StdlibDeploymentTarget 6.3, *)
+-@_silgen_name("swift_getDefaultExecutor")
+-internal func _getDefaultExecutorAsTaskExecutor() -> UnownedTaskExecutor {
+-  return unsafe Task.unownedDefaultExecutor
+-}
++
+ 
+ @available(StdlibDeploymentTarget 6.3, *)
+ @_silgen_name("swift_dispatchMain")
+--- a/GlobalExecutor.cpp
++++ b/GlobalExecutor.cpp
+@@ -71,14 +71,8 @@
+ SWIFT_CC(swift)
+ bool swift::swift_task_invokeSwiftCheckIsolated(SerialExecutorRef executor)
+ {
+-  if (!executor.hasSerialExecutorWitnessTable())
+-    return false;
+-
+-  _task_serialExecutor_checkIsolated(
+-        executor.getIdentity(), swift_getObjectType(executor.getIdentity()),
+-        executor.getSerialExecutorWitnessTable());
+-
+-  return true;
++  // Only custom serial executors supply a witness table.
++  return false;
+ }
+ 
+ extern "C" bool _swift_task_invokeSwiftCheckIsolated_c(SwiftExecutorRef executor)
+@@ -96,15 +90,7 @@
+ SWIFT_CC(swift) int8_t
+ swift::swift_task_invokeSwiftIsIsolatingCurrentContext(SerialExecutorRef executor)
+ {
+-  if (!executor.hasSerialExecutorWitnessTable()) {
+-    return static_cast<int8_t>(IsIsolatingCurrentContextDecision::NotIsolated);
+-  }
+-
+-  auto decision = _task_serialExecutor_isIsolatingCurrentContext(
+-        executor.getIdentity(), swift_getObjectType(executor.getIdentity()),
+-        executor.getSerialExecutorWitnessTable());
+-
+-  return decision;
++  return static_cast<int8_t>(IsIsolatingCurrentContextDecision::Unknown);
+ }
+ 
+ extern "C" int8_t
+--- a/MainActor.swift
++++ b/MainActor.swift
+@@ -12,7 +12,7 @@
+ 
+ import Swift
+ 
+-#if os(WASI) || !$Embedded
++#if os(WASI) || os(Windows) || !$Embedded
+ 
+ #if SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
+ @available(SwiftStdlib 5.1, *)
+--- a/Task.cpp
++++ b/Task.cpp
+@@ -212,13 +212,9 @@
+ 
+ TaskExecutorRef
+ InitialTaskExecutorOwnedPreferenceTaskOptionRecord::getExecutorRefFromUnownedTaskExecutor() const {
+-  if (!Identity) return TaskExecutorRef::undefined();
+-
+-  TaskExecutorRef executorRef = _task_taskExecutor_getTaskExecutorRef(
+-      Identity,
+-      /*selfType=*/swift_getObjectType(Identity),
+-      /*wtable=*/WitnessTable);
+-    return executorRef;
++  if (Identity)
++    swift_Concurrency_fatalError(0, "Custom task executor preferences require a task executor witness table");
++  return TaskExecutorRef::undefined();
+ }
+ 
+ void NullaryContinuationJob::process(Job *_job) {
+@@ -767,7 +763,10 @@
+ 
+     case TaskOptionRecordKind::InitialTaskExecutorOwned:
+       #if SWIFT_CONCURRENCY_EMBEDDED
+-      swift_unreachable("owned TaskExecutor cannot be used in embedded Swift");
++      // createTask may pass an owned preference record containing nil.
++      // The Embedded accessor rejects non-nil custom executor preferences.
++      taskExecutor = cast<InitialTaskExecutorOwnedPreferenceTaskOptionRecord>(option)
++                         ->getExecutorRefFromUnownedTaskExecutor();
+       #else
+       taskExecutor = cast<InitialTaskExecutorOwnedPreferenceTaskOptionRecord>(option)
+                          ->getExecutorRefFromUnownedTaskExecutor();
+@@ -1889,7 +1888,7 @@
+ 
+ SWIFT_CC(swift)
+ void swift::swift_continuation_logFailedCheck(const char *message) {
+-  swift_reportError(0, message);
++  std::fputs(message, stderr);
+ }
+ 
+ // This has moved; the implementation is now in the executor; the declaration
+--- a/TaskSleep.swift
++++ b/TaskSleep.swift
+@@ -14,7 +14,6 @@
+ 
+ #if !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
+ @available(SwiftStdlib 5.1, *)
+-@_unavailableInEmbedded
+ extension Task where Success == Never, Failure == Never {
+   @available(*, deprecated, renamed: "Task.sleep(nanoseconds:)")
+   /// Suspends the current task for at least the given duration
+@@ -47,7 +46,7 @@
+ 
+   /// The type of continuation used in the implementation of
+   /// sleep(nanoseconds:).
+-  typealias SleepContinuation = UnsafeContinuation<(), Error>
++  typealias SleepContinuation = UnsafeContinuation<Bool, Never>
+ 
+   /// Describes the state of a sleep() operation.
+   @unsafe enum SleepState {
+@@ -170,7 +169,7 @@
+         // "finished" state.
+         if unsafe token.exchange(expected: state, desired: .finished) {
+           // The sleep finished, so invoke the continuation: we're done.
+-          unsafe continuation.resume()
++          unsafe continuation.resume(returning: true)
+           return
+         }
+ 
+@@ -216,7 +215,7 @@
+         if unsafe token.exchange(expected: state, desired: .cancelled) {
+           // We recorded the task cancellation before the sleep finished, so
+           // invoke the continuation with the cancellation error.
+-          unsafe continuation.resume(throwing: _Concurrency.CancellationError())
++          unsafe continuation.resume(returning: false)
+           return
+         }
+ 
+@@ -237,102 +236,99 @@
+   /// this function throws `CancellationError`.
+   ///
+   /// This function doesn't block the underlying thread.
+-  public static func sleep(nanoseconds duration: UInt64) async throws {
++  public static func sleep(nanoseconds duration: UInt64) async throws(CancellationError) {
+     // Create a token which will initially have the value "not started", which
+     // means the continuation has neither been created nor completed.
+     let token = unsafe UnsafeSleepStateToken()
+ 
+-    do {
+-      // Install a cancellation handler to resume the continuation by
+-      // throwing CancellationError.
+-      try await withTaskCancellationHandler {
+-        let _: () = try unsafe await withUnsafeThrowingContinuation { continuation in
+-          while true {
+-            let state = unsafe token.load()
+-            switch unsafe state {
+-            case .notStarted:
+-              // Try to swap in the continuation state.
+-              let newState = unsafe SleepState.activeContinuation(continuation)
+-              if unsafe !token.exchange(expected: state, desired: newState) {
+-                // Keep trying!
+-                continue
++    // Install a cancellation handler to resume the continuation by
++    // throwing CancellationError.
++    let completed = await withTaskCancellationHandler {
++      unsafe await withUnsafeContinuation { (continuation: SleepContinuation) in
++        while true {
++          let state = unsafe token.load()
++          switch unsafe state {
++          case .notStarted:
++            // Try to swap in the continuation state.
++            let newState = unsafe SleepState.activeContinuation(continuation)
++            if unsafe !token.exchange(expected: state, desired: newState) {
++              // Keep trying!
++              continue
++            }
++
++            // Create a task that resumes the continuation normally if it
++            // finishes first. Enqueue it directly with the delay, so it fires
++            // when we're done sleeping.
++            let sleepTaskFlags = taskCreateFlags(
++              priority: nil, isChildTask: false, copyTaskLocals: false,
++              inheritContext: false, enqueueJob: false,
++              addPendingGroupTaskUnconditionally: false,
++              isDiscardingTask: false, isSynchronousStart: false)
++            let (sleepTask, _) = Builtin.createAsyncTask(sleepTaskFlags) {
++              unsafe onSleepWake(token)
++            }
++
++            let job = Builtin.convertTaskToJob(sleepTask)
++
++            if #available(StdlibDeploymentTarget 6.3, *) {
++              #if !$Embedded
++              if let executor = Task.currentSchedulingExecutor {
++                executor.enqueue(ExecutorJob(context: job),
++                                 after: .nanoseconds(duration),
++                                 clock: .continuous)
++                return
+               }
+-
+-              // Create a task that resumes the continuation normally if it
+-              // finishes first. Enqueue it directly with the delay, so it fires
+-              // when we're done sleeping.
+-              let sleepTaskFlags = taskCreateFlags(
+-                priority: nil, isChildTask: false, copyTaskLocals: false,
+-                inheritContext: false, enqueueJob: false,
+-                addPendingGroupTaskUnconditionally: false,
+-                isDiscardingTask: false, isSynchronousStart: false)
+-              let (sleepTask, _) = Builtin.createAsyncTask(sleepTaskFlags) {
+-                unsafe onSleepWake(token)
+-              }
+-
+-              let job = Builtin.convertTaskToJob(sleepTask)
+-
+-              if #available(StdlibDeploymentTarget 6.3, *) {
+-                #if !$Embedded
+-                if let executor = Task.currentSchedulingExecutor {
+-                  executor.enqueue(ExecutorJob(context: job),
+-                                   after: .nanoseconds(duration),
+-                                   clock: .continuous)
+-                  return
+-                }
+-                #endif
+-              }
+-
+-              // If there is no current scheduling executor, fall back to
+-              // _enqueueJobGlobalWithDelay()
+-              _enqueueJobGlobalWithDelay(duration, job)
+-              return
+-
+-            case .activeContinuation, .finished:
+-              fatalError("Impossible to have multiple active continuations")
+-
+-            case .cancelled:
+-              fatalError("Impossible to have cancelled before we began")
+-
+-            case .cancelledBeforeStarted:
+-              // Finish the continuation normally. We'll throw later, after
+-              // we clean up.
+-              unsafe continuation.resume()
+-              return
+-          }
+-        }
+-        }
+-      } onCancel: {
+-        unsafe onSleepCancel(token)
+-      }
+-
+-      // Determine whether we got cancelled before we even started.
+-      let cancelledBeforeStarted: Bool
+-      switch unsafe token.load() {
+-      case .notStarted, .activeContinuation, .cancelled:
+-        fatalError("Invalid state for non-cancelled sleep task")
+-
+-      case .cancelledBeforeStarted:
+-        cancelledBeforeStarted = true
+-
+-      case .finished:
+-        cancelledBeforeStarted = false
+-      }
+-
+-      // We got here without being cancelled, so deallocate the storage for
+-      // the flag word and continuation.
+-      unsafe token.deallocate()
+-
+-      // If we got cancelled before we even started, through the cancellation
+-      // error now.
+-      if cancelledBeforeStarted {
+-        throw _Concurrency.CancellationError()
+-      }
+-    } catch {
+-      // The task was cancelled; propagate the error. The "on wake" task is
+-      // responsible for deallocating the flag word and continuation, if it's
+-      // still running.
+-      throw error
++              #endif
++            }
++
++            // If there is no current scheduling executor, fall back to
++            // _enqueueJobGlobalWithDelay()
++            _enqueueJobGlobalWithDelay(duration, job)
++            return
++
++          case .activeContinuation, .finished:
++            fatalError("Impossible to have multiple active continuations")
++
++          case .cancelled:
++            fatalError("Impossible to have cancelled before we began")
++
++          case .cancelledBeforeStarted:
++            // Finish the continuation normally. We'll throw later, after
++            // we clean up.
++            unsafe continuation.resume(returning: true)
++            return
++        }
++      }
++      }
++    } onCancel: {
++      unsafe onSleepCancel(token)
++    }
++
++    // Cancellation after publication transfers the token to the delayed job.
++    // It may already have freed it by the time this task resumes.
++    if !completed { throw _Concurrency.CancellationError() }
++
++    // Determine whether we got cancelled before we even started.
++    let cancelledBeforeStarted: Bool
++    switch unsafe token.load() {
++    case .notStarted, .activeContinuation, .cancelled:
++      fatalError("Invalid state for non-cancelled sleep task")
++
++    case .cancelledBeforeStarted:
++      cancelledBeforeStarted = true
++
++    case .finished:
++      cancelledBeforeStarted = false
++    }
++
++    // We got here without being cancelled, so deallocate the storage for
++    // the flag word and continuation.
++    unsafe token.deallocate()
++
++    // If we got cancelled before we even started, through the cancellation
++    // error now.
++    if cancelledBeforeStarted {
++      throw _Concurrency.CancellationError()
+     }
+   }
+ }
+--- a/TaskSleepDuration.swift
++++ b/TaskSleepDuration.swift
+@@ -89,8 +89,8 @@
+     do {
+       // Install a cancellation handler to resume the continuation by
+       // throwing CancellationError.
+-      try await withTaskCancellationHandler {
+-        let _: () = try unsafe await withUnsafeThrowingContinuation { continuation in
++      let completed = await withTaskCancellationHandler {
++        unsafe await withUnsafeContinuation { (continuation: SleepContinuation) in
+           while true {
+             let state = unsafe token.load()
+             switch unsafe state {
+@@ -167,7 +167,7 @@
+             case .cancelledBeforeStarted:
+               // Finish the continuation normally. We'll throw later, after
+               // we clean up.
+-              unsafe continuation.resume()
++              unsafe continuation.resume(returning: true)
+               return
+           }
+         }
+@@ -175,6 +175,8 @@
+       } onCancel: {
+         unsafe onSleepCancel(token)
+       }
++
++      if !completed { throw _Concurrency.CancellationError() }
+ 
+       // Determine whether we got cancelled before we even started.
+       let cancelledBeforeStarted: Bool
